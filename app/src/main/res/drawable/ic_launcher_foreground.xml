@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Steamed window frame -->
+    <path
+        android:fillColor="#263B59"
+        android:strokeColor="#7DD3FC"
+        android:strokeWidth="3.5"
+        android:pathData="M28,28 L80,28 L80,80 L28,80 Z" />
+    <!-- Top-left claimed cyan box -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M31,31 L53,31 L53,53 L31,53 Z" />
+    <!-- Bottom-right claimed coral box -->
+    <path
+        android:fillColor="#FB923C"
+        android:pathData="M55,55 L77,55 L77,77 L55,77 Z" />
+    <!-- Grid divider lines -->
+    <path
+        android:strokeColor="#E0F2FE"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M54,28 L54,80 M28,54 L80,54" />
+    <!-- Grid corner dots -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M28,24 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8 M54,24 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8 M80,24 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8 M28,50 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8 M54,50 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8 M80,50 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8 M28,76 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8 M54,76 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8 M80,76 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8" />
+</vector>
