@@ -1,0 +1,168 @@
+name: Build & Release Foggy Boxes APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Publish as a Beta / Pre-release'
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: 'Optional changelog notes for this release'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate or unpack Android project
+        id: locate
+        shell: bash
+        run: |
+          LATEST_ZIP=$(find . -maxdepth 2 -type f -name '*.zip' -not -path './.git/*' | awk -F/ '{print $NF "\t" $0}' | sort -V | tail -n 1 | cut -f2-)
+
+          if [ -n "$LATEST_ZIP" ]; then
+            echo "Found ZIP archive: $LATEST_ZIP"
+            rm -rf _build_src
+            mkdir -p _build_src
+            unzip -oq "$LATEST_ZIP" -d _build_src
+            SETTINGS_FILE=$(find _build_src -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1)
+          else
+            SETTINGS_FILE=$(find . -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) -not -path './.git/*' | head -n 1)
+          fi
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::Could not find settings.gradle.kts in the repo or inside any uploaded .zip file."
+            ls -la
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "Using Gradle project root: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          # Extract versionName from app/build.gradle.kts (supports val appVersionName = "..." or versionName = "...")
+          VERSION_NAME=$(grep -E '(appVersionName|versionName)\s*=\s*"[^"]+"' "$PROJECT_DIR/app/build.gradle.kts" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME="0.0.0"
+          fi
+          echo "Detected versionName: $VERSION_NAME"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+
+          # Determine release tag and prerelease flag
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            RELEASE_TAG="v${VERSION_NAME}"
+          fi
+
+          IS_PRERELEASE="false"
+          if [ "${{ github.event.inputs.prerelease }}" = "true" ]; then
+            IS_PRERELEASE="true"
+          elif echo "$RELEASE_TAG" | grep -Eqi -- '-(alpha|beta|rc|pre)'; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Configure release signing keystore (if provided)
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.FOGGY_BOXES_KEYSTORE_BASE64 }}
+        run: |
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "Decoding keystore from FOGGY_BOXES_KEYSTORE_BASE64 secret..."
+            echo "$KEYSTORE_B64" | base64 --decode > "$PROJECT_DIR/app/foggy_boxes.jks"
+            echo "keystore_path=$PROJECT_DIR/app/foggy_boxes.jks" >> "$GITHUB_OUTPUT"
+          elif [ -f "./foggy_boxes.jks" ]; then
+            echo "Using persistent repo-root foggy_boxes.jks..."
+            cp "./foggy_boxes.jks" "$PROJECT_DIR/app/foggy_boxes.jks"
+            echo "keystore_path=$PROJECT_DIR/app/foggy_boxes.jks" >> "$GITHUB_OUTPUT"
+          else
+            echo "No release keystore configured; build will use debug signing fallback."
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Versioned Release APK
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        env:
+          FOGGY_BOXES_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          FOGGY_BOXES_KEYSTORE_PASSWORD: ${{ secrets.FOGGY_BOXES_KEYSTORE_PASSWORD }}
+          FOGGY_BOXES_KEY_ALIAS: ${{ secrets.FOGGY_BOXES_KEY_ALIAS }}
+          FOGGY_BOXES_KEY_PASSWORD: ${{ secrets.FOGGY_BOXES_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Verify Versioned APK Output
+        id: apk
+        shell: bash
+        run: |
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          VERSION_NAME="${{ steps.locate.outputs.version_name }}"
+          APK_FILE=$(find "$PROJECT_DIR/app/build/outputs/apk/release" -maxdepth 1 -type f -name '*.apk' | head -n 1)
+
+          if [ -z "$APK_FILE" ]; then
+            echo "::error::No release APK was produced."
+            exit 1
+          fi
+
+          EXPECTED_NAME="FoggyBoxes-v${VERSION_NAME}.apk"
+          FINAL_APK_DIR="$PROJECT_DIR/app/build/outputs/apk/release"
+          if [ "$(basename "$APK_FILE")" != "$EXPECTED_NAME" ]; then
+            mv "$APK_FILE" "$FINAL_APK_DIR/$EXPECTED_NAME"
+            APK_FILE="$FINAL_APK_DIR/$EXPECTED_NAME"
+          fi
+
+          echo "Prepared APK: $APK_FILE"
+          echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$EXPECTED_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FoggyBoxes-v${{ steps.locate.outputs.version_name }}-apk
+          path: ${{ steps.apk.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.locate.outputs.release_tag }}
+          name: Foggy Boxes ${{ steps.locate.outputs.release_tag }}
+          prerelease: ${{ steps.locate.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ${{ github.event.inputs.release_notes != '' && github.event.inputs.release_notes || 'Automated Android APK build of Foggy Boxes.' }}
+
+            **APK File:** `${{ steps.apk.outputs.apk_name }}`
+            **Install:** Download the `.apk` below on your Android device and tap to install.
+          files: |
+            ${{ steps.apk.outputs.apk_path }}
