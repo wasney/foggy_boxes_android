@@ -1,8 +1,11 @@
 package com.wasney.foggyboxes
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -17,6 +20,8 @@ import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
@@ -30,6 +35,12 @@ import com.wasney.foggyboxes.game.FoggyBoxesAi
 import com.wasney.foggyboxes.game.FoggyBoxesEngine
 import com.wasney.foggyboxes.game.GameMode
 import com.wasney.foggyboxes.game.SoundEffects
+import com.wasney.foggyboxes.net.NearbyTransport
+import com.wasney.foggyboxes.net.NetMessage
+import com.wasney.foggyboxes.net.P2pMode
+import com.wasney.foggyboxes.net.P2pTransport
+import com.wasney.foggyboxes.net.P2pTransportListener
+import com.wasney.foggyboxes.net.WebRtcTransport
 import com.wasney.foggyboxes.settings.CrashLogger
 import com.wasney.foggyboxes.settings.GamePrefs
 import com.wasney.foggyboxes.update.AppUpdater
@@ -51,6 +62,17 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var aiJob: Job? = null
 
+    // 2-Device Serverless P2P state
+    private var activeTransport: P2pTransport? = null
+    private var isP2pConnected: Boolean = false
+    private var isP2pHost: Boolean = false
+    private var remotePeerName: String = "Friend"
+    private var activeP2pMode: P2pMode? = null
+    private var multiplayerDialog: AlertDialog? = null
+    private var activeStatusView: TextView? = null
+    private var pendingNearbyAction: (() -> Unit)? = null
+    private var suppressModeToggleCallback: Boolean = false
+
     private lateinit var foggyBoardView: FoggyBoardView
     private lateinit var toggleGameMode: MaterialButtonToggleGroup
     private lateinit var btnQuickOption: MaterialButton
@@ -64,12 +86,31 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvTurnStatus: TextView
     private lateinit var tvStatsFooter: TextView
 
+    private val nearbyPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val allGranted = grants.values.all { it }
+        if (allGranted) {
+            pendingNearbyAction?.invoke()
+        } else {
+            Toast.makeText(
+                this,
+                "Bluetooth & Nearby Wi-Fi permissions are needed for Local Nearby play.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        pendingNearbyAction = null
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashLogger.install(this)
         setContentView(R.layout.activity_main)
 
         prefs = GamePrefs(this)
+        if (prefs.gameMode == GameMode.TWO_DEVICE) {
+            prefs.gameMode = GameMode.VS_AI
+        }
         bindViews()
         setupListeners()
         startNewGame()
@@ -82,6 +123,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         aiJob?.cancel()
         uiScope.cancel()
+        disconnectP2p(sendBye = true, revertToAi = false)
         soundEffects.release()
         super.onDestroy()
     }
@@ -100,12 +142,18 @@ class MainActivity : AppCompatActivity() {
         tvTurnStatus = findViewById(R.id.tvTurnStatus)
         tvStatsFooter = findViewById(R.id.tvStatsFooter)
 
-        val checkedId = if (prefs.gameMode == GameMode.PASS_AND_PLAY) {
-            R.id.btnModePassPlay
-        } else {
-            R.id.btnModeAi
+        syncModeToggleUi()
+    }
+
+    private fun syncModeToggleUi() {
+        suppressModeToggleCallback = true
+        val checkedId = when (prefs.gameMode) {
+            GameMode.PASS_AND_PLAY -> R.id.btnModePassPlay
+            GameMode.TWO_DEVICE -> R.id.btnModeTwoDevice
+            else -> R.id.btnModeAi
         }
         toggleGameMode.check(checkedId)
+        suppressModeToggleCallback = false
     }
 
     private fun setupListeners() {
@@ -114,40 +162,78 @@ class MainActivity : AppCompatActivity() {
         }
 
         toggleGameMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            val newMode = if (checkedId == R.id.btnModePassPlay) {
-                GameMode.PASS_AND_PLAY
-            } else {
-                GameMode.VS_AI
-            }
-            if (prefs.gameMode != newMode) {
-                prefs.gameMode = newMode
-                startNewGame()
+            if (!isChecked || suppressModeToggleCallback) return@addOnButtonCheckedListener
+            when (checkedId) {
+                R.id.btnModeTwoDevice -> {
+                    if (!isP2pConnected) {
+                        showMultiplayerDialog()
+                    }
+                }
+                R.id.btnModePassPlay -> {
+                    if (isP2pConnected) disconnectP2p(sendBye = true, revertToAi = false)
+                    if (prefs.gameMode != GameMode.PASS_AND_PLAY) {
+                        prefs.gameMode = GameMode.PASS_AND_PLAY
+                        startNewGame()
+                    }
+                }
+                else -> {
+                    if (isP2pConnected) disconnectP2p(sendBye = true, revertToAi = false)
+                    if (prefs.gameMode != GameMode.VS_AI) {
+                        prefs.gameMode = GameMode.VS_AI
+                        startNewGame()
+                    }
+                }
             }
         }
 
         btnQuickOption.setOnClickListener {
-            if (prefs.gameMode == GameMode.VS_AI) {
-                prefs.aiDifficulty = when (prefs.aiDifficulty) {
-                    AiDifficulty.EASY -> AiDifficulty.MEDIUM
-                    AiDifficulty.MEDIUM -> AiDifficulty.HARD
-                    AiDifficulty.HARD -> AiDifficulty.EASY
+            when (prefs.gameMode) {
+                GameMode.TWO_DEVICE -> {
+                    if (isP2pConnected) {
+                        disconnectP2p(sendBye = true, revertToAi = true)
+                        Toast.makeText(this, "Left 2-device match.", Toast.LENGTH_SHORT).show()
+                    } else {
+                        showMultiplayerDialog()
+                    }
                 }
-                Toast.makeText(this, "AI Difficulty: ${prefs.aiDifficulty.label}", Toast.LENGTH_SHORT).show()
-                startNewGame()
-            } else {
-                prefs.gridSize = when (prefs.gridSize) {
-                    4 -> 6
-                    6 -> 8
-                    else -> 4
+                GameMode.VS_AI -> {
+                    prefs.aiDifficulty = when (prefs.aiDifficulty) {
+                        AiDifficulty.EASY -> AiDifficulty.MEDIUM
+                        AiDifficulty.MEDIUM -> AiDifficulty.HARD
+                        AiDifficulty.HARD -> AiDifficulty.EASY
+                    }
+                    Toast.makeText(this, "AI Difficulty: ${prefs.aiDifficulty.label}", Toast.LENGTH_SHORT).show()
+                    startNewGame()
                 }
-                Toast.makeText(this, "Board Size: ${prefs.gridSize}×${prefs.gridSize}", Toast.LENGTH_SHORT).show()
-                startNewGame()
+                GameMode.PASS_AND_PLAY -> {
+                    prefs.gridSize = when (prefs.gridSize) {
+                        4 -> 6
+                        6 -> 8
+                        else -> 4
+                    }
+                    Toast.makeText(this, "Board Size: ${prefs.gridSize}×${prefs.gridSize}", Toast.LENGTH_SHORT).show()
+                    startNewGame()
+                }
             }
         }
 
         btnNewGame.setOnClickListener {
-            startNewGame()
+            if (prefs.gameMode == GameMode.TWO_DEVICE && isP2pConnected) {
+                val seed = System.currentTimeMillis()
+                val size = prefs.gridSize
+                val bonus = prefs.bonusBoxesEnabled
+                activeTransport?.send(
+                    NetMessage.StartGame(
+                        gridSize = size,
+                        bonusEnabled = bonus,
+                        bonusSeed = seed,
+                        hostName = prefs.player1Name
+                    )
+                )
+                startSyncedP2pGame(size, bonus, seed)
+            } else {
+                startNewGame()
+            }
         }
 
         btnUndo.setOnClickListener {
@@ -166,6 +252,8 @@ class MainActivity : AppCompatActivity() {
             dashedP2 = prefs.distinctLinePatterns
         )
     }
+
+    private fun localPlayerNumber(): Int = if (isP2pHost) 1 else 2
 
     private fun startNewGame() {
         aiJob?.cancel()
@@ -188,12 +276,44 @@ class MainActivity : AppCompatActivity() {
         updateHud()
     }
 
+    private fun startSyncedP2pGame(gridSize: Int, bonusEnabled: Boolean, bonusSeed: Long) {
+        aiJob?.cancel()
+        engine = FoggyBoxesEngine(
+            boxRows = gridSize,
+            boxCols = gridSize,
+            bonusBoxesEnabled = bonusEnabled,
+            bonusSeed = bonusSeed
+        )
+        foggyBoardView.engine = engine
+        val p1Display = if (isP2pHost) prefs.player1Name else remotePeerName
+        val p2Display = if (isP2pHost) remotePeerName else prefs.player1Name
+        foggyBoardView.p1Badge = badgeFor(p1Display, "P1")
+        foggyBoardView.p2Badge = badgeFor(p2Display, "P2")
+        applyBoardPlayerStyles()
+        foggyBoardView.inputEnabled = (engine.currentPlayer == localPlayerNumber())
+        foggyBoardView.refreshBoard()
+        updateHud()
+    }
+
     private fun handleHumanMove(move: EdgeMove) {
         if (prefs.gameMode == GameMode.VS_AI && engine.currentPlayer == 2) return
+        if (prefs.gameMode == GameMode.TWO_DEVICE) {
+            if (!isP2pConnected || engine.currentPlayer != localPlayerNumber()) return
+        }
+
         val result = engine.applyMove(move)
         if (!result.valid) return
 
+        if (prefs.gameMode == GameMode.TWO_DEVICE && isP2pConnected) {
+            activeTransport?.send(NetMessage.Move(move))
+        }
+
         triggerFeedback(result.claimedBoxes.isNotEmpty(), result.bonusClaimed)
+        foggyBoardView.inputEnabled = when (prefs.gameMode) {
+            GameMode.TWO_DEVICE -> !result.gameOver && engine.currentPlayer == localPlayerNumber()
+            GameMode.VS_AI -> !result.gameOver && engine.currentPlayer == 1
+            GameMode.PASS_AND_PLAY -> !result.gameOver
+        }
         foggyBoardView.refreshBoard()
         updateHud()
 
@@ -201,6 +321,21 @@ class MainActivity : AppCompatActivity() {
             handleGameOver()
         } else if (prefs.gameMode == GameMode.VS_AI && engine.currentPlayer == 2) {
             scheduleAiTurn()
+        }
+    }
+
+    private fun handleRemoteMove(move: EdgeMove) {
+        if (prefs.gameMode != GameMode.TWO_DEVICE || !isP2pConnected) return
+        val result = engine.applyMove(move)
+        if (!result.valid) return
+
+        triggerFeedback(result.claimedBoxes.isNotEmpty(), result.bonusClaimed)
+        foggyBoardView.inputEnabled = !result.gameOver && engine.currentPlayer == localPlayerNumber()
+        foggyBoardView.refreshBoard()
+        updateHud()
+
+        if (result.gameOver) {
+            handleGameOver()
         }
     }
 
@@ -231,6 +366,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleUndo() {
+        if (prefs.gameMode == GameMode.TWO_DEVICE) return
         aiJob?.cancel()
         if (!engine.canUndo()) return
 
@@ -249,8 +385,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateHud() {
         val isAi = prefs.gameMode == GameMode.VS_AI
-        val p1Label = if (isAi) "You" else prefs.player1Name
-        val p2Label = if (isAi) "Foggy AI (${prefs.aiDifficulty.label})" else prefs.player2Name
+        val isP2p = prefs.gameMode == GameMode.TWO_DEVICE
+
+        val p1Label = when {
+            isP2p -> if (isP2pHost) "${prefs.player1Name} (You)" else remotePeerName
+            isAi -> "You"
+            else -> prefs.player1Name
+        }
+        val p2Label = when {
+            isP2p -> if (isP2pHost) remotePeerName else "${prefs.player1Name} (You)"
+            isAi -> "Foggy AI (${prefs.aiDifficulty.label})"
+            else -> prefs.player2Name
+        }
 
         val p1Color = prefs.player1ColorInt
         val p2Color = prefs.player2ColorInt
@@ -263,14 +409,22 @@ class MainActivity : AppCompatActivity() {
         tvP1Score.text = engine.player1Score.toString()
         tvP2Score.text = engine.player2Score.toString()
 
-        btnQuickOption.text = if (isAi) {
-            prefs.aiDifficulty.label
-        } else {
-            "${prefs.gridSize}×${prefs.gridSize}"
+        btnQuickOption.text = when {
+            isP2p -> if (isP2pConnected) "Leave" else "Link"
+            isAi -> prefs.aiDifficulty.label
+            else -> "${prefs.gridSize}×${prefs.gridSize}"
         }
+        btnQuickOption.setTextColor(
+            if (isP2p && isP2pConnected) {
+                ContextCompat.getColor(this, R.color.accent_danger)
+            } else {
+                ContextCompat.getColor(this, R.color.p1_cyan)
+            }
+        )
 
-        btnUndo.isEnabled = engine.canUndo()
-        btnUndo.alpha = if (engine.canUndo()) 1.0f else 0.45f
+        val undoAllowed = !isP2p && engine.canUndo()
+        btnUndo.isEnabled = undoAllowed
+        btnUndo.alpha = if (undoAllowed) 1.0f else 0.40f
 
         if (engine.isGameOver()) {
             tvTurnStatus.text = when {
@@ -279,6 +433,10 @@ class MainActivity : AppCompatActivity() {
                 else -> "Tie Game!"
             }
             tvTurnStatus.setTextColor(neutralColor)
+        } else if (isP2p) {
+            val myTurn = engine.currentPlayer == localPlayerNumber()
+            tvTurnStatus.text = if (myTurn) "Your Turn" else "${remotePeerName}'s Turn"
+            tvTurnStatus.setTextColor(if (engine.currentPlayer == 1) p1Color else p2Color)
         } else if (engine.currentPlayer == 1) {
             tvTurnStatus.text = if (isAi) "Your Turn" else "$p1Label's Turn"
             tvTurnStatus.setTextColor(p1Color)
@@ -288,9 +446,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         val remaining = engine.remainingBoxes()
-        val bonusNote = if (prefs.bonusBoxesEnabled) " · ★2x On" else ""
-        val recordNote = if (isAi) " · Record ${prefs.aiWins}W-${prefs.aiLosses}L" else ""
-        tvStatsFooter.text = "${engine.boxRows}×${engine.boxCols} Grid · $remaining boxes left$bonusNote$recordNote"
+        val bonusNote = if (engine.bonusBoxesEnabled) " · ★2x On" else ""
+        val extraNote = when {
+            isP2p -> {
+                val modeTag = if (activeP2pMode == P2pMode.WEBRTC_ONLINE) "Online P2P" else "Nearby P2P"
+                " · $modeTag"
+            }
+            isAi -> " · Record ${prefs.aiWins}W-${prefs.aiLosses}L"
+            else -> ""
+        }
+        tvStatsFooter.text = "${engine.boxRows}×${engine.boxCols} Grid · $remaining boxes left$bonusNote$extraNote"
     }
 
     private fun handleGameOver() {
@@ -298,8 +463,17 @@ class MainActivity : AppCompatActivity() {
         soundEffects.playGameOver(prefs.soundEnabled)
 
         val isAi = prefs.gameMode == GameMode.VS_AI
-        val p1Label = if (isAi) "You" else prefs.player1Name
-        val p2Label = if (isAi) "Foggy AI" else prefs.player2Name
+        val isP2p = prefs.gameMode == GameMode.TWO_DEVICE
+        val p1Label = when {
+            isP2p -> if (isP2pHost) "You" else remotePeerName
+            isAi -> "You"
+            else -> prefs.player1Name
+        }
+        val p2Label = when {
+            isP2p -> if (isP2pHost) remotePeerName else "You"
+            isAi -> "Foggy AI"
+            else -> prefs.player2Name
+        }
 
         if (isAi) {
             if (engine.player1Score > engine.player2Score) {
@@ -320,9 +494,342 @@ class MainActivity : AppCompatActivity() {
         MaterialAlertDialogBuilder(this)
             .setTitle(headline)
             .setMessage(summary)
-            .setPositiveButton("Play Again") { _, _ -> startNewGame() }
+            .setPositiveButton("Play Again") { _, _ ->
+                if (isP2p && isP2pConnected) {
+                    val seed = System.currentTimeMillis()
+                    activeTransport?.send(
+                        NetMessage.StartGame(prefs.gridSize, prefs.bonusBoxesEnabled, seed, prefs.player1Name)
+                    )
+                    startSyncedP2pGame(prefs.gridSize, prefs.bonusBoxesEnabled, seed)
+                } else {
+                    startNewGame()
+                }
+            }
             .setNegativeButton("Inspect Board", null)
             .show()
+    }
+
+    // --- 2-Device Serverless Multiplayer Lobby ---
+
+    private fun showMultiplayerDialog() {
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_multiplayer, null)
+
+        val toggleTransport = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleMpTransport)
+        val panelNearby = view.findViewById<LinearLayout>(R.id.panelNearby)
+        val panelOnline = view.findViewById<LinearLayout>(R.id.panelOnline)
+
+        val btnNearbyHost = view.findViewById<MaterialButton>(R.id.btnNearbyHost)
+        val btnNearbyJoin = view.findViewById<MaterialButton>(R.id.btnNearbyJoin)
+        val tvNearbyStatus = view.findViewById<TextView>(R.id.tvNearbyStatus)
+        val llNearbyHosts = view.findViewById<LinearLayout>(R.id.llNearbyHosts)
+
+        val btnOnlineHost = view.findViewById<MaterialButton>(R.id.btnOnlineHost)
+        val btnOnlineJoin = view.findViewById<MaterialButton>(R.id.btnOnlineJoin)
+        val tvOnlineStatus = view.findViewById<TextView>(R.id.tvOnlineStatus)
+        val panelOnlineHost = view.findViewById<LinearLayout>(R.id.panelOnlineHost)
+        val tvOfferCodePreview = view.findViewById<TextView>(R.id.tvOfferCodePreview)
+        val btnCopyOffer = view.findViewById<MaterialButton>(R.id.btnCopyOffer)
+        val btnShareOffer = view.findViewById<MaterialButton>(R.id.btnShareOffer)
+        val etGuestReplyInput = view.findViewById<EditText>(R.id.etGuestReplyInput)
+        val btnConnectWithReply = view.findViewById<MaterialButton>(R.id.btnConnectWithReply)
+
+        val panelOnlineJoin = view.findViewById<LinearLayout>(R.id.panelOnlineJoin)
+        val etHostOfferInput = view.findViewById<EditText>(R.id.etHostOfferInput)
+        val btnGenerateReply = view.findViewById<MaterialButton>(R.id.btnGenerateReply)
+        val panelReplyOutput = view.findViewById<LinearLayout>(R.id.panelReplyOutput)
+        val tvReplyCodePreview = view.findViewById<TextView>(R.id.tvReplyCodePreview)
+        val btnCopyReply = view.findViewById<MaterialButton>(R.id.btnCopyReply)
+        val btnShareReply = view.findViewById<MaterialButton>(R.id.btnShareReply)
+
+        var currentOfferCode = ""
+        var currentReplyCode = ""
+        val discoveredHosts = linkedMapOf<String, String>()
+
+        fun refreshNearbyHostList(transport: NearbyTransport) {
+            llNearbyHosts.removeAllViews()
+            if (discoveredHosts.isEmpty()) return
+            for ((endpointId, hostName) in discoveredHosts) {
+                val btn = MaterialButton(this).apply {
+                    text = "Join $hostName"
+                    setOnClickListener {
+                        transport.connectToHost(endpointId, prefs.player1Name)
+                    }
+                }
+                llNearbyHosts.addView(btn)
+            }
+        }
+
+        toggleTransport.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val isOnline = checkedId == R.id.btnTabOnline
+            panelNearby.visibility = if (isOnline) View.GONE else View.VISIBLE
+            panelOnline.visibility = if (isOnline) View.VISIBLE else View.GONE
+            activeStatusView = if (isOnline) tvOnlineStatus else tvNearbyStatus
+        }
+        activeStatusView = tvNearbyStatus
+
+        btnNearbyHost.setOnClickListener {
+            ensureNearbyPermissions {
+                disconnectP2p(sendBye = false, revertToAi = false)
+                activeStatusView = tvNearbyStatus
+                val transport = NearbyTransport(this, createTransportListener(P2pMode.NEARBY_LOCAL))
+                activeTransport = transport
+                transport.startHosting(prefs.player1Name)
+            }
+        }
+
+        btnNearbyJoin.setOnClickListener {
+            ensureNearbyPermissions {
+                disconnectP2p(sendBye = false, revertToAi = false)
+                discoveredHosts.clear()
+                llNearbyHosts.removeAllViews()
+                activeStatusView = tvNearbyStatus
+                val transport = NearbyTransport(this, createTransportListener(P2pMode.NEARBY_LOCAL))
+                activeTransport = transport
+                transport.startDiscovery(
+                    onHostFound = { id, name ->
+                        discoveredHosts[id] = name
+                        tvNearbyStatus.text = "Found ${discoveredHosts.size} nearby host(s). Tap to join:"
+                        refreshNearbyHostList(transport)
+                    },
+                    onHostLost = { id ->
+                        discoveredHosts.remove(id)
+                        refreshNearbyHostList(transport)
+                    }
+                )
+            }
+        }
+
+        btnOnlineHost.setOnClickListener {
+            disconnectP2p(sendBye = false, revertToAi = false)
+            panelOnlineJoin.visibility = View.GONE
+            panelOnlineHost.visibility = View.VISIBLE
+            tvOfferCodePreview.text = "Generating invite code…"
+            activeStatusView = tvOnlineStatus
+            val transport = WebRtcTransport(this, createTransportListener(P2pMode.WEBRTC_ONLINE))
+            activeTransport = transport
+            transport.createHostOffer { offerCode ->
+                currentOfferCode = offerCode
+                tvOfferCodePreview.text = offerCode
+            }
+        }
+
+        btnCopyOffer.setOnClickListener {
+            if (currentOfferCode.isNotBlank()) {
+                copyText("Foggy Boxes Invite Code", currentOfferCode)
+            }
+        }
+
+        btnShareOffer.setOnClickListener {
+            if (currentOfferCode.isNotBlank()) {
+                shareText("Foggy Boxes Invite Code", currentOfferCode)
+            }
+        }
+
+        btnConnectWithReply.setOnClickListener {
+            val replyCode = etGuestReplyInput.text.toString().trim()
+            val rtc = activeTransport as? WebRtcTransport
+            if (replyCode.isBlank()) {
+                Toast.makeText(this, "Paste your friend's FB2:... reply code first.", Toast.LENGTH_SHORT).show()
+            } else if (rtc == null) {
+                Toast.makeText(this, "Tap Host Online first.", Toast.LENGTH_SHORT).show()
+            } else {
+                rtc.applyGuestAnswer(replyCode)
+            }
+        }
+
+        btnOnlineJoin.setOnClickListener {
+            disconnectP2p(sendBye = false, revertToAi = false)
+            panelOnlineHost.visibility = View.GONE
+            panelOnlineJoin.visibility = View.VISIBLE
+            panelReplyOutput.visibility = View.GONE
+            activeStatusView = tvOnlineStatus
+        }
+
+        btnGenerateReply.setOnClickListener {
+            val offerCode = etHostOfferInput.text.toString().trim()
+            if (offerCode.isBlank()) {
+                Toast.makeText(this, "Paste the host's FB1:... invite code first.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            disconnectP2p(sendBye = false, revertToAi = false)
+            activeStatusView = tvOnlineStatus
+            val transport = WebRtcTransport(this, createTransportListener(P2pMode.WEBRTC_ONLINE))
+            activeTransport = transport
+            transport.acceptHostOffer(offerCode) { replyCode ->
+                currentReplyCode = replyCode
+                tvReplyCodePreview.text = replyCode
+                panelReplyOutput.visibility = View.VISIBLE
+            }
+        }
+
+        btnCopyReply.setOnClickListener {
+            if (currentReplyCode.isNotBlank()) {
+                copyText("Foggy Boxes Reply Code", currentReplyCode)
+            }
+        }
+
+        btnShareReply.setOnClickListener {
+            if (currentReplyCode.isNotBlank()) {
+                shareText("Foggy Boxes Reply Code", currentReplyCode)
+            }
+        }
+
+        multiplayerDialog?.dismiss()
+        multiplayerDialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.multiplayer_title)
+            .setView(view)
+            .setNegativeButton("Cancel") { _, _ ->
+                if (!isP2pConnected) {
+                    disconnectP2p(sendBye = false, revertToAi = false)
+                    syncModeToggleUi()
+                }
+            }
+            .setOnCancelListener {
+                if (!isP2pConnected) {
+                    disconnectP2p(sendBye = false, revertToAi = false)
+                    syncModeToggleUi()
+                }
+            }
+            .show()
+    }
+
+    private fun createTransportListener(mode: P2pMode): P2pTransportListener {
+        return object : P2pTransportListener {
+            override fun onStatusChanged(status: String) {
+                activeStatusView?.text = status
+            }
+
+            override fun onConnected(peerName: String, isHost: Boolean) {
+                isP2pConnected = true
+                isP2pHost = isHost
+                remotePeerName = peerName
+                activeP2pMode = mode
+                prefs.gameMode = GameMode.TWO_DEVICE
+                syncModeToggleUi()
+                multiplayerDialog?.dismiss()
+                multiplayerDialog = null
+                activeStatusView = null
+
+                activeTransport?.send(NetMessage.Hello(prefs.player1Name))
+                if (isHost) {
+                    val seed = System.currentTimeMillis()
+                    val size = prefs.gridSize
+                    val bonus = prefs.bonusBoxesEnabled
+                    activeTransport?.send(
+                        NetMessage.StartGame(
+                            gridSize = size,
+                            bonusEnabled = bonus,
+                            bonusSeed = seed,
+                            hostName = prefs.player1Name
+                        )
+                    )
+                    startSyncedP2pGame(size, bonus, seed)
+                } else {
+                    startSyncedP2pGame(prefs.gridSize, prefs.bonusBoxesEnabled, System.currentTimeMillis())
+                }
+                Toast.makeText(
+                    this@MainActivity,
+                    "Connected to $peerName (${if (isHost) "You go first!" else "Waiting for host…"})",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
+            override fun onMessageReceived(message: NetMessage) {
+                when (message) {
+                    is NetMessage.Hello -> {
+                        remotePeerName = message.playerName
+                        val p1Display = if (isP2pHost) prefs.player1Name else remotePeerName
+                        val p2Display = if (isP2pHost) remotePeerName else prefs.player1Name
+                        foggyBoardView.p1Badge = badgeFor(p1Display, "P1")
+                        foggyBoardView.p2Badge = badgeFor(p2Display, "P2")
+                        foggyBoardView.refreshBoard()
+                        updateHud()
+                    }
+                    is NetMessage.StartGame -> {
+                        remotePeerName = message.hostName
+                        startSyncedP2pGame(message.gridSize, message.bonusEnabled, message.bonusSeed)
+                    }
+                    is NetMessage.Move -> {
+                        handleRemoteMove(message.move)
+                    }
+                    is NetMessage.Bye -> {
+                        Toast.makeText(this@MainActivity, "$remotePeerName left the match.", Toast.LENGTH_SHORT).show()
+                        disconnectP2p(sendBye = false, revertToAi = true)
+                    }
+                }
+            }
+
+            override fun onDisconnected(reason: String) {
+                if (isP2pConnected) {
+                    Toast.makeText(this@MainActivity, reason, Toast.LENGTH_SHORT).show()
+                    disconnectP2p(sendBye = false, revertToAi = true)
+                }
+            }
+
+            override fun onError(message: String) {
+                activeStatusView?.text = "Error: $message"
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun disconnectP2p(sendBye: Boolean, revertToAi: Boolean) {
+        if (sendBye && isP2pConnected) {
+            activeTransport?.send(NetMessage.Bye)
+        }
+        activeTransport?.disconnect()
+        activeTransport = null
+        isP2pConnected = false
+        isP2pHost = false
+        activeP2pMode = null
+        if (revertToAi) {
+            prefs.gameMode = GameMode.VS_AI
+            syncModeToggleUi()
+            startNewGame()
+        }
+    }
+
+    private fun ensureNearbyPermissions(onGranted: () -> Unit) {
+        val needed = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            } else {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+        }.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+
+        if (needed.isEmpty()) {
+            onGranted()
+        } else {
+            pendingNearbyAction = onGranted
+            nearbyPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun copyText(label: String, text: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun shareText(subject: String, text: String) {
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        startActivity(Intent.createChooser(shareIntent, subject))
     }
 
     private fun triggerFeedback(claimedBox: Boolean, isBonus: Boolean) {
@@ -471,14 +978,16 @@ class MainActivity : AppCompatActivity() {
                 prefs.includePrereleases = switchPrerelease.isChecked
                 prefs.autoCheckUpdates = switchAutoUpdate.isChecked
 
-                if (boardSettingsChanged) {
+                if (boardSettingsChanged && prefs.gameMode != GameMode.TWO_DEVICE) {
                     startNewGame()
                 } else {
-                    foggyBoardView.p1Badge = badgeFor(prefs.player1Name, "P1")
-                    foggyBoardView.p2Badge = if (prefs.gameMode == GameMode.VS_AI) {
-                        "AI"
-                    } else {
-                        badgeFor(prefs.player2Name, "P2")
+                    if (prefs.gameMode != GameMode.TWO_DEVICE) {
+                        foggyBoardView.p1Badge = badgeFor(prefs.player1Name, "P1")
+                        foggyBoardView.p2Badge = if (prefs.gameMode == GameMode.VS_AI) {
+                            "AI"
+                        } else {
+                            badgeFor(prefs.player2Name, "P2")
+                        }
                     }
                     applyBoardPlayerStyles()
                     foggyBoardView.refreshBoard()
@@ -576,9 +1085,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Last Crash Log")
             .setMessage(logText)
             .setPositiveButton("Copy") { _, _ ->
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Foggy Boxes Crash Log", logText))
-                Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                copyText("Foggy Boxes Crash Log", logText)
             }
             .setNeutralButton("Clear") { _, _ ->
                 CrashLogger.clearLastCrash(this)

@@ -4,7 +4,8 @@ import kotlin.random.Random
 
 enum class GameMode {
     VS_AI,
-    PASS_AND_PLAY
+    PASS_AND_PLAY,
+    TWO_DEVICE
 }
 
 enum class AiDifficulty(val label: String) {
@@ -38,7 +39,8 @@ data class MoveResult(
 class FoggyBoxesEngine(
     val boxRows: Int = 6,
     val boxCols: Int = 6,
-    val bonusBoxesEnabled: Boolean = true
+    val bonusBoxesEnabled: Boolean = true,
+    val bonusSeed: Long = System.currentTimeMillis()
 ) {
     // 0 = unclaimed, 1 = Player 1, 2 = Player 2 / AI
     val horizontalEdges: Array<IntArray> = Array(boxRows + 1) { IntArray(boxCols) }
@@ -69,11 +71,11 @@ class FoggyBoxesEngine(
 
     init {
         if (bonusBoxesEnabled) {
-            seedBonusBoxes()
+            seedBonusBoxes(bonusSeed)
         }
     }
 
-    private fun seedBonusBoxes() {
+    private fun seedBonusBoxes(seed: Long) {
         val total = boxRows * boxCols
         val bonusCount = (total / 7).coerceIn(2, 6)
         val allCoords = mutableListOf<Pair<Int, Int>>()
@@ -82,7 +84,7 @@ class FoggyBoxesEngine(
                 allCoords.add(r to c)
             }
         }
-        allCoords.shuffle(Random.Default)
+        allCoords.shuffle(Random(seed))
         for (i in 0 until bonusCount.coerceAtMost(allCoords.size)) {
             val (r, c) = allCoords[i]
             bonusBoxes[r][c] = true
