@@ -3,8 +3,9 @@ name: Build & Release Foggy Boxes APK
 on:
   push:
     branches: [ main, master ]
-    tags:
-      - 'v*'
+    paths:
+      - '*.zip'
+      - '*/*.zip'
   workflow_dispatch:
     inputs:
       prerelease:
@@ -28,23 +29,61 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Locate or unpack Android project
+      - name: Unpack ZIP into repository and clean up archives
         id: locate
         shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.FOGGY_BOXES_KEYSTORE_BASE64 }}
         run: |
           LATEST_ZIP=$(find . -maxdepth 2 -type f -name '*.zip' -not -path './.git/*' | awk -F/ '{print $NF "\t" $0}' | sort -V | tail -n 1 | cut -f2-)
 
           if [ -n "$LATEST_ZIP" ]; then
             echo "Found ZIP archive: $LATEST_ZIP"
-            rm -rf _build_src
-            mkdir -p _build_src
-            unzip -oq "$LATEST_ZIP" -d _build_src
-            SETTINGS_FILE=$(find _build_src -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1)
-          else
-            SETTINGS_FILE=$(find . -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) -not -path './.git/*' | head -n 1)
+            # Unpack into repo root, skipping .github/workflows/* (GITHUB_TOKEN cannot push workflow file edits)
+            unzip -oq "$LATEST_ZIP" -x ".github/workflows/*" -d .
+
+            # Handle zips that wrap everything inside a single top-level folder
+            if [ ! -f "./settings.gradle.kts" ] && [ ! -f "./settings.gradle" ]; then
+              NESTED_SETTINGS=$(find . -maxdepth 3 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) -not -path './.git/*' | head -n 1)
+              if [ -n "$NESTED_SETTINGS" ]; then
+                NESTED_DIR=$(dirname "$NESTED_SETTINGS")
+                if [ "$NESTED_DIR" != "." ]; then
+                  echo "Flattening nested project directory: $NESTED_DIR"
+                  cp -a "$NESTED_DIR/." .
+                  rm -rf "$NESTED_DIR"
+                fi
+              fi
+            fi
+
+            # Delete all uploaded .zip archives to keep the repository clean
+            find . -maxdepth 2 -type f -name '*.zip' -not -path './.git/*' -print -delete
+
+            # Commit and push unpacked source files back to the branch (with [skip ci] to prevent loops)
+            if [[ "${GITHUB_REF}" == refs/heads/* ]]; then
+              BRANCH_NAME="${GITHUB_REF#refs/heads/}"
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+              # Keep bundled keystore tracked if no GitHub Secret keystore is configured
+              if [ -z "$KEYSTORE_B64" ] && [ -f "app/foggy_boxes.jks" ]; then
+                git add -f app/foggy_boxes.jks
+              fi
+
+              git add -A
+              if ! git diff --cached --quiet; then
+                git commit -m "Unpack $(basename "$LATEST_ZIP") and remove zip archive [skip ci]"
+                git push origin "HEAD:${BRANCH_NAME}"
+                echo "Committed unpacked project files and removed zip archive."
+              else
+                echo "No repository changes to commit after unpacking."
+              fi
+            fi
           fi
 
+          SETTINGS_FILE=$(find . -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) -not -path './.git/*' | head -n 1)
           if [ -z "$SETTINGS_FILE" ]; then
             echo "::error::Could not find settings.gradle.kts in the repo or inside any uploaded .zip file."
             ls -la
@@ -55,7 +94,7 @@ jobs:
           echo "Using Gradle project root: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-          # Extract versionName from app/build.gradle.kts (supports val appVersionName = "..." or versionName = "...")
+          # Extract versionName from app/build.gradle.kts
           VERSION_NAME=$(grep -E '(appVersionName|versionName)\s*=\s*"[^"]+"' "$PROJECT_DIR/app/build.gradle.kts" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           if [ -z "$VERSION_NAME" ]; then
             VERSION_NAME="0.0.0"
@@ -63,13 +102,7 @@ jobs:
           echo "Detected versionName: $VERSION_NAME"
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
-          # Determine release tag and prerelease flag
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            RELEASE_TAG="${GITHUB_REF_NAME}"
-          else
-            RELEASE_TAG="v${VERSION_NAME}"
-          fi
-
+          RELEASE_TAG="v${VERSION_NAME}"
           IS_PRERELEASE="false"
           if [ "${{ github.event.inputs.prerelease }}" = "true" ]; then
             IS_PRERELEASE="true"
@@ -80,7 +113,7 @@ jobs:
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
-      - name: Configure release signing keystore (if provided)
+      - name: Configure release signing keystore
         id: signing
         shell: bash
         env:
@@ -94,6 +127,9 @@ jobs:
           elif [ -f "./foggy_boxes.jks" ]; then
             echo "Using persistent repo-root foggy_boxes.jks..."
             cp "./foggy_boxes.jks" "$PROJECT_DIR/app/foggy_boxes.jks"
+            echo "keystore_path=$PROJECT_DIR/app/foggy_boxes.jks" >> "$GITHUB_OUTPUT"
+          elif [ -f "$PROJECT_DIR/app/foggy_boxes.jks" ]; then
+            echo "Using persistent app/foggy_boxes.jks..."
             echo "keystore_path=$PROJECT_DIR/app/foggy_boxes.jks" >> "$GITHUB_OUTPUT"
           else
             echo "No release keystore configured; build will use debug signing fallback."
