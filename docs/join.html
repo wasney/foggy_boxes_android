@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Join Foggy Boxes Match</title>
+  <style>
+    :root {
+      color-scheme: dark;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at top, #1e3552 0%, #0b131e 70%);
+      color: #f0f7ff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 20px;
+      box-sizing: border-box;
+    }
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: rgba(22, 34, 51, 0.92);
+      border: 1px solid #2e4663;
+      border-radius: 20px;
+      padding: 28px 24px;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 24px;
+      letter-spacing: 0.3px;
+    }
+    .sub {
+      margin: 0 0 20px;
+      color: #9bb3cc;
+      font-size: 14px;
+    }
+    .code-box {
+      background: #0f1b2b;
+      border: 1px solid #38bdf8;
+      border-radius: 14px;
+      padding: 14px;
+      margin: 16px 0 22px;
+      font-size: 28px;
+      font-weight: 800;
+      letter-spacing: 6px;
+      color: #38bdf8;
+    }
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 14px 18px;
+      border-radius: 12px;
+      border: none;
+      font-size: 16px;
+      font-weight: 700;
+      text-decoration: none;
+      cursor: pointer;
+      box-sizing: border-box;
+      margin-bottom: 10px;
+    }
+    .btn-primary {
+      background: #38bdf8;
+      color: #0b131e;
+    }
+    .btn-secondary {
+      background: #1e2e45;
+      color: #f0f7ff;
+      border: 1px solid #2e4663;
+      font-size: 14px;
+    }
+    .hint {
+      margin-top: 14px;
+      font-size: 12px;
+      color: #9bb3cc;
+      line-height: 1.5;
+    }
+    .hint a {
+      color: #7dd3fc;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Foggy Boxes</h1>
+    <p class="sub">You've been invited to an online match!</p>
+    <div id="roomCode" class="code-box">------</div>
+    <a id="openAppBtn" class="btn btn-primary" href="#">Open in Foggy Boxes</a>
+    <button id="copyBtn" class="btn btn-secondary" type="button">Copy Room Code</button>
+    <p class="hint">
+      Don't have Foggy Boxes installed yet?<br />
+      <a href="https://github.com/wasney/foggy_boxes_android/releases/latest">Download the latest Android APK</a>
+    </p>
+  </div>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const raw = (params.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12);
+      const codeEl = document.getElementById("roomCode");
+      const openBtn = document.getElementById("openAppBtn");
+      const copyBtn = document.getElementById("copyBtn");
+
+      if (raw) {
+        codeEl.textContent = raw;
+        const deepLink = "foggyboxes://join?room=" + encodeURIComponent(raw);
+        openBtn.href = deepLink;
+        // Attempt automatic launch into the Android app
+        setTimeout(function () {
+          window.location.href = deepLink;
+        }, 250);
+      } else {
+        codeEl.textContent = "NO CODE";
+        openBtn.style.display = "none";
+      }
+
+      copyBtn.addEventListener("click", function () {
+        if (!raw) return;
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(raw).then(function () {
+            copyBtn.textContent = "Copied!";
+            setTimeout(function () { copyBtn.textContent = "Copy Room Code"; }, 1800);
+          });
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

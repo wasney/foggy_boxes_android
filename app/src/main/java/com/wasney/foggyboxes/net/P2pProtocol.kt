@@ -6,7 +6,7 @@ import org.json.JSONObject
 
 enum class P2pMode {
     NEARBY_LOCAL,
-    WEBRTC_ONLINE
+    ONLINE_LINK
 }
 
 sealed class NetMessage {

@@ -37,10 +37,10 @@ import com.wasney.foggyboxes.game.GameMode
 import com.wasney.foggyboxes.game.SoundEffects
 import com.wasney.foggyboxes.net.NearbyTransport
 import com.wasney.foggyboxes.net.NetMessage
+import com.wasney.foggyboxes.net.OnlineRelayTransport
 import com.wasney.foggyboxes.net.P2pMode
 import com.wasney.foggyboxes.net.P2pTransport
 import com.wasney.foggyboxes.net.P2pTransportListener
-import com.wasney.foggyboxes.net.WebRtcTransport
 import com.wasney.foggyboxes.settings.CrashLogger
 import com.wasney.foggyboxes.settings.GamePrefs
 import com.wasney.foggyboxes.update.AppUpdater
@@ -62,10 +62,8 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var aiJob: Job? = null
 
-    // Live in-memory game mode (source of truth for active session)
     private var activeGameMode: GameMode = GameMode.VS_AI
 
-    // 2-Device Serverless P2P state
     private var activeTransport: P2pTransport? = null
     private var isP2pConnected: Boolean = false
     private var isP2pHost: Boolean = false
@@ -125,6 +123,14 @@ class MainActivity : AppCompatActivity() {
         if (prefs.autoCheckUpdates) {
             checkForUpdates(manual = false, statusView = null)
         }
+
+        handleIncomingInviteIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingInviteIntent(intent)
     }
 
     override fun onDestroy() {
@@ -133,6 +139,26 @@ class MainActivity : AppCompatActivity() {
         disconnectP2p(sendBye = true, revertToAi = false)
         soundEffects.release()
         super.onDestroy()
+    }
+
+    private fun handleIncomingInviteIntent(incoming: Intent?) {
+        val uri = incoming?.data ?: return
+        val roomParam = uri.getQueryParameter("room")
+        val code = if (!roomParam.isNullOrBlank()) {
+            OnlineRelayTransport.extractRoomCode(roomParam)
+        } else {
+            OnlineRelayTransport.extractRoomCode(uri.toString())
+        }
+        if (code.length < 4) return
+
+        // Clear intent data so rotation doesn't re-trigger
+        incoming.data = null
+        joinOnlineRoomDirect(code)
+    }
+
+    private fun joinOnlineRoomDirect(roomCode: String) {
+        disconnectP2p(sendBye = true, revertToAi = false)
+        showMultiplayerDialog(initialOnlineTab = true, autoJoinCode = roomCode)
     }
 
     private fun bindViews() {
@@ -477,7 +503,7 @@ class MainActivity : AppCompatActivity() {
         val bonusNote = if (engine.bonusBoxesEnabled) " · ★2x On" else ""
         val extraNote = when {
             isP2p -> {
-                val modeTag = if (activeP2pMode == P2pMode.WEBRTC_ONLINE) "Online P2P" else "Nearby P2P"
+                val modeTag = if (activeP2pMode == P2pMode.ONLINE_LINK) "Online Match" else "Nearby P2P"
                 " · $modeTag"
             }
             isAi -> " · Record ${prefs.aiWins}W-${prefs.aiLosses}L"
@@ -537,9 +563,12 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // --- 2-Device Serverless Multiplayer Lobby ---
+    // --- 2-Device Multiplayer Lobby (Local Nearby + 1-Tap Online Link) ---
 
-    private fun showMultiplayerDialog() {
+    private fun showMultiplayerDialog(
+        initialOnlineTab: Boolean = false,
+        autoJoinCode: String? = null
+    ) {
         val view = LayoutInflater.from(this).inflate(R.layout.dialog_multiplayer, null)
 
         val toggleTransport = view.findViewById<MaterialButtonToggleGroup>(R.id.toggleMpTransport)
@@ -555,22 +584,16 @@ class MainActivity : AppCompatActivity() {
         val btnOnlineJoin = view.findViewById<MaterialButton>(R.id.btnOnlineJoin)
         val tvOnlineStatus = view.findViewById<TextView>(R.id.tvOnlineStatus)
         val panelOnlineHost = view.findViewById<LinearLayout>(R.id.panelOnlineHost)
-        val tvOfferCodePreview = view.findViewById<TextView>(R.id.tvOfferCodePreview)
-        val btnCopyOffer = view.findViewById<MaterialButton>(R.id.btnCopyOffer)
-        val btnShareOffer = view.findViewById<MaterialButton>(R.id.btnShareOffer)
-        val etGuestReplyInput = view.findViewById<EditText>(R.id.etGuestReplyInput)
-        val btnConnectWithReply = view.findViewById<MaterialButton>(R.id.btnConnectWithReply)
+        val tvRoomCodeDisplay = view.findViewById<TextView>(R.id.tvRoomCodeDisplay)
+        val btnShareInviteLink = view.findViewById<MaterialButton>(R.id.btnShareInviteLink)
+        val btnCopyInviteLink = view.findViewById<MaterialButton>(R.id.btnCopyInviteLink)
 
         val panelOnlineJoin = view.findViewById<LinearLayout>(R.id.panelOnlineJoin)
-        val etHostOfferInput = view.findViewById<EditText>(R.id.etHostOfferInput)
-        val btnGenerateReply = view.findViewById<MaterialButton>(R.id.btnGenerateReply)
-        val panelReplyOutput = view.findViewById<LinearLayout>(R.id.panelReplyOutput)
-        val tvReplyCodePreview = view.findViewById<TextView>(R.id.tvReplyCodePreview)
-        val btnCopyReply = view.findViewById<MaterialButton>(R.id.btnCopyReply)
-        val btnShareReply = view.findViewById<MaterialButton>(R.id.btnShareReply)
+        val etRoomCodeInput = view.findViewById<EditText>(R.id.etRoomCodeInput)
+        val btnJoinOnlineRoom = view.findViewById<MaterialButton>(R.id.btnJoinOnlineRoom)
 
-        var currentOfferCode = ""
-        var currentReplyCode = ""
+        var currentRoomCode = ""
+        var currentInviteUrl = ""
         val discoveredHosts = linkedMapOf<String, String>()
 
         fun refreshNearbyHostList(transport: NearbyTransport) {
@@ -594,7 +617,15 @@ class MainActivity : AppCompatActivity() {
             panelOnline.visibility = if (isOnline) View.VISIBLE else View.GONE
             activeStatusView = if (isOnline) tvOnlineStatus else tvNearbyStatus
         }
-        activeStatusView = tvNearbyStatus
+
+        if (initialOnlineTab) {
+            toggleTransport.check(R.id.btnTabOnline)
+            panelNearby.visibility = View.GONE
+            panelOnline.visibility = View.VISIBLE
+            activeStatusView = tvOnlineStatus
+        } else {
+            activeStatusView = tvNearbyStatus
+        }
 
         btnNearbyHost.setOnClickListener {
             ensureNearbyPermissions {
@@ -632,37 +663,27 @@ class MainActivity : AppCompatActivity() {
             disconnectP2p(sendBye = false, revertToAi = false)
             panelOnlineJoin.visibility = View.GONE
             panelOnlineHost.visibility = View.VISIBLE
-            tvOfferCodePreview.text = "Generating invite code…"
+            tvRoomCodeDisplay.text = "------"
             activeStatusView = tvOnlineStatus
-            val transport = WebRtcTransport(this, createTransportListener(P2pMode.WEBRTC_ONLINE))
+            val transport = OnlineRelayTransport(createTransportListener(P2pMode.ONLINE_LINK))
             activeTransport = transport
-            transport.createHostOffer { offerCode ->
-                currentOfferCode = offerCode
-                tvOfferCodePreview.text = offerCode
+            transport.hostRoom(prefs.player1Name) { code, inviteUrl ->
+                currentRoomCode = code
+                currentInviteUrl = inviteUrl
+                tvRoomCodeDisplay.text = code
             }
         }
 
-        btnCopyOffer.setOnClickListener {
-            if (currentOfferCode.isNotBlank()) {
-                copyText("Foggy Boxes Invite Code", currentOfferCode)
+        btnShareInviteLink.setOnClickListener {
+            if (currentInviteUrl.isNotBlank()) {
+                val shareBody = "Play Foggy Boxes with me!\nTap to join: $currentInviteUrl\n(Or enter room code: $currentRoomCode)"
+                shareText("Foggy Boxes Match Invite", shareBody)
             }
         }
 
-        btnShareOffer.setOnClickListener {
-            if (currentOfferCode.isNotBlank()) {
-                shareText("Foggy Boxes Invite Code", currentOfferCode)
-            }
-        }
-
-        btnConnectWithReply.setOnClickListener {
-            val replyCode = etGuestReplyInput.text.toString().trim()
-            val rtc = activeTransport as? WebRtcTransport
-            if (replyCode.isBlank()) {
-                Toast.makeText(this, "Paste your friend's FB2:... reply code first.", Toast.LENGTH_SHORT).show()
-            } else if (rtc == null) {
-                Toast.makeText(this, "Tap Host Online first.", Toast.LENGTH_SHORT).show()
-            } else {
-                rtc.applyGuestAnswer(replyCode)
+        btnCopyInviteLink.setOnClickListener {
+            if (currentInviteUrl.isNotBlank()) {
+                copyText("Foggy Boxes Invite Link", currentInviteUrl)
             }
         }
 
@@ -670,37 +691,24 @@ class MainActivity : AppCompatActivity() {
             disconnectP2p(sendBye = false, revertToAi = false)
             panelOnlineHost.visibility = View.GONE
             panelOnlineJoin.visibility = View.VISIBLE
-            panelReplyOutput.visibility = View.GONE
             activeStatusView = tvOnlineStatus
         }
 
-        btnGenerateReply.setOnClickListener {
-            val offerCode = etHostOfferInput.text.toString().trim()
-            if (offerCode.isBlank()) {
-                Toast.makeText(this, "Paste the host's FB1:... invite code first.", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+        fun triggerJoinOnline(raw: String) {
+            val cleaned = raw.trim()
+            if (cleaned.isBlank()) {
+                Toast.makeText(this, "Enter a room code or paste an invite link.", Toast.LENGTH_SHORT).show()
+                return
             }
             disconnectP2p(sendBye = false, revertToAi = false)
             activeStatusView = tvOnlineStatus
-            val transport = WebRtcTransport(this, createTransportListener(P2pMode.WEBRTC_ONLINE))
+            val transport = OnlineRelayTransport(createTransportListener(P2pMode.ONLINE_LINK))
             activeTransport = transport
-            transport.acceptHostOffer(offerCode) { replyCode ->
-                currentReplyCode = replyCode
-                tvReplyCodePreview.text = replyCode
-                panelReplyOutput.visibility = View.VISIBLE
-            }
+            transport.joinRoom(cleaned, prefs.player1Name)
         }
 
-        btnCopyReply.setOnClickListener {
-            if (currentReplyCode.isNotBlank()) {
-                copyText("Foggy Boxes Reply Code", currentReplyCode)
-            }
-        }
-
-        btnShareReply.setOnClickListener {
-            if (currentReplyCode.isNotBlank()) {
-                shareText("Foggy Boxes Reply Code", currentReplyCode)
-            }
+        btnJoinOnlineRoom.setOnClickListener {
+            triggerJoinOnline(etRoomCodeInput.text.toString())
         }
 
         multiplayerDialog?.dismiss()
@@ -720,6 +728,13 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .show()
+
+        if (!autoJoinCode.isNullOrBlank()) {
+            panelOnlineHost.visibility = View.GONE
+            panelOnlineJoin.visibility = View.VISIBLE
+            etRoomCodeInput.setText(autoJoinCode)
+            triggerJoinOnline(autoJoinCode)
+        }
     }
 
     private fun createTransportListener(mode: P2pMode): P2pTransportListener {
@@ -739,7 +754,9 @@ class MainActivity : AppCompatActivity() {
                 multiplayerDialog = null
                 activeStatusView = null
 
-                activeTransport?.send(NetMessage.Hello(prefs.player1Name))
+                if (mode == P2pMode.NEARBY_LOCAL) {
+                    activeTransport?.send(NetMessage.Hello(prefs.player1Name))
+                }
                 if (isHost) {
                     val seed = System.currentTimeMillis()
                     val size = prefs.gridSize

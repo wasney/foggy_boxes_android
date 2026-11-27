@@ -3,8 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = "1.1.2"
-val appVersionCode = 7
+val appVersionName = "1.2.0"
+val appVersionCode = 8
 
 val envKeystorePath = System.getenv("FOGGY_BOXES_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
 val envStorePassword = System.getenv("FOGGY_BOXES_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
@@ -96,5 +96,4 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.2.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
-    implementation("io.github.webrtc-sdk:android:144.7559.09")
 }
