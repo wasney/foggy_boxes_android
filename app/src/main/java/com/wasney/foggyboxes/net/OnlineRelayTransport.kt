@@ -8,6 +8,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -15,8 +16,8 @@ import kotlin.random.Random
 
 /**
  * Zero-server worldwide online transport using ntfy.sh HTTPS JSON streaming pub/sub.
- * Works through 4G/5G carrier CGNAT and strict Wi-Fi firewalls where direct WebRTC fails,
- * and enables 1-tap shareable invite links with a short 6-character room code.
+ * Automatically reconnects with ?since= replay when Android backgrounds the app (e.g., while
+ * switching to SMS/Messenger to share an invite link), so neither player is dropped.
  */
 class OnlineRelayTransport(
     private val listener: P2pTransportListener
@@ -32,26 +33,44 @@ class OnlineRelayTransport(
     private var active = false
     @Volatile
     private var streamConnection: HttpURLConnection? = null
+    @Volatile
+    private var lastEventId: String? = null
     private var streamThread: Thread? = null
 
     private var roomCode: String = ""
     private var isHostRole: Boolean = false
     private val connectedNotified = AtomicBoolean(false)
+    private val roomReadyNotified = AtomicBoolean(false)
     private var myDisplayName: String = "Player"
+    private val seenEventIds = Collections.synchronizedSet(HashSet<String>())
+
+    private val guestHelloRetryRunnable = object : Runnable {
+        override fun run() {
+            if (active && !isHostRole && !connectedNotified.get()) {
+                send(NetMessage.Hello(myDisplayName))
+                mainHandler.postDelayed(this, 3000L)
+            }
+        }
+    }
 
     fun hostRoom(myName: String, onRoomReady: (code: String, inviteUrl: String) -> Unit) {
         disconnect()
         myDisplayName = myName.ifBlank { "Host" }
         isHostRole = true
         connectedNotified.set(false)
+        roomReadyNotified.set(false)
+        lastEventId = null
+        seenEventIds.clear()
         roomCode = generateRoomCode()
         val inviteUrl = buildInviteUrl(roomCode)
 
         postStatus("Opening online room $roomCode…")
-        startStream(
-            onStreamOpened = {
-                postStatus("Room $roomCode is live! Send the link to your friend—match starts as soon as they tap it.")
-                mainHandler.post { onRoomReady(roomCode, inviteUrl) }
+        startResilientStream(
+            onFirstOpen = {
+                if (roomReadyNotified.compareAndSet(false, true)) {
+                    postStatus("Room $roomCode is live! Share the link—you can switch to your texting app and come right back.")
+                    mainHandler.post { onRoomReady(roomCode, inviteUrl) }
+                }
             }
         )
     }
@@ -66,88 +85,120 @@ class OnlineRelayTransport(
         myDisplayName = myName.ifBlank { "Guest" }
         isHostRole = false
         connectedNotified.set(false)
+        roomReadyNotified.set(false)
+        lastEventId = null
+        seenEventIds.clear()
         roomCode = parsed
 
         postStatus("Joining room $roomCode…")
-        startStream(
-            onStreamOpened = {
-                postStatus("Connected to room $roomCode! Waiting for host to start…")
-                // Announce ourselves to the host
-                send(NetMessage.Hello(myDisplayName))
-                // Retry once after 2s in case host just opened the stream
-                mainHandler.postDelayed({
-                    if (active && !connectedNotified.get()) {
-                        send(NetMessage.Hello(myDisplayName))
-                    }
-                }, 2000L)
+        startResilientStream(
+            onFirstOpen = {
+                if (roomReadyNotified.compareAndSet(false, true)) {
+                    postStatus("Connected to room $roomCode! Waiting for host to start…")
+                    send(NetMessage.Hello(myDisplayName))
+                    mainHandler.removeCallbacks(guestHelloRetryRunnable)
+                    mainHandler.postDelayed(guestHelloRetryRunnable, 3000L)
+                }
             }
         )
     }
 
-    private fun startStream(onStreamOpened: () -> Unit) {
+    /**
+     * Called from Activity.onResume() when returning from SMS/Messenger.
+     * Interrupts any stale backgrounded socket so the loop immediately reconnects and replays
+     * any missed messages via ?since=.
+     */
+    fun resumeIfNeeded() {
+        if (!active || roomCode.isBlank()) return
+        sendExecutor.execute {
+            try {
+                streamConnection?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun startResilientStream(onFirstOpen: () -> Unit) {
         active = true
         val topic = topicFor(roomCode)
-        val urlStr = "$RELAY_BASE/$topic/json"
 
         streamThread = Thread {
-            try {
-                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 12_000
-                    readTimeout = 0 // Long-lived streaming response
-                    setRequestProperty("Accept", "application/x-ndjson")
-                    setRequestProperty("User-Agent", "FoggyBoxes-Android/${BuildConfig.VERSION_NAME}")
-                }
-                streamConnection = conn
+            var consecutiveFailures = 0
+            while (active) {
+                try {
+                    val sinceParam = lastEventId ?: "2m"
+                    val urlStr = "$RELAY_BASE/$topic/json?since=$sinceParam"
+                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 12_000
+                        readTimeout = 65_000 // ntfy sends keepalive every ~45s
+                        setRequestProperty("Accept", "application/x-ndjson")
+                        setRequestProperty("User-Agent", "FoggyBoxes-Android/${BuildConfig.VERSION_NAME}")
+                    }
+                    streamConnection = conn
 
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    postError("Online relay returned HTTP $code. Please try again.")
-                    return@Thread
-                }
-
-                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                    var opened = false
-                    while (active) {
-                        val line = reader.readLine() ?: break
-                        if (line.isBlank()) continue
-                        val eventJson = try {
-                            JSONObject(line)
-                        } catch (_: Exception) {
-                            continue
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        conn.disconnect()
+                        consecutiveFailures++
+                        if (consecutiveFailures >= 5 && !connectedNotified.get()) {
+                            postError("Online relay returned HTTP $code. Please try again.")
+                            return@Thread
                         }
-                        when (eventJson.optString("event")) {
-                            "open" -> {
-                                if (!opened) {
-                                    opened = true
-                                    onStreamOpened()
+                        sleepQuietly(1500L)
+                        continue
+                    }
+
+                    consecutiveFailures = 0
+                    BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                        while (active) {
+                            val line = reader.readLine() ?: break
+                            if (line.isBlank()) continue
+                            val eventJson = try {
+                                JSONObject(line)
+                            } catch (_: Exception) {
+                                continue
+                            }
+                            val eventType = eventJson.optString("event")
+                            val eventId = eventJson.optString("id", "")
+                            when (eventType) {
+                                "open" -> {
+                                    onFirstOpen()
+                                }
+                                "message" -> {
+                                    if (eventId.isNotBlank()) {
+                                        lastEventId = eventId
+                                        if (!seenEventIds.add(eventId)) {
+                                            continue // Already processed before reconnect
+                                        }
+                                    }
+                                    val rawMsg = eventJson.optString("message", "")
+                                    handleIncomingEnvelope(rawMsg)
                                 }
                             }
-                            "message" -> {
-                                val rawMsg = eventJson.optString("message", "")
-                                handleIncomingEnvelope(rawMsg)
-                            }
                         }
                     }
+                    conn.disconnect()
+                } catch (_: Exception) {
+                    // Socket aborted (e.g., user switched to SMS app) or transient network blip ->
+                    // silently reconnect and replay missed messages via ?since=
                 }
 
-                if (active && connectedNotified.getAndSet(false)) {
-                    mainHandler.post { listener.onDisconnected("Online connection closed.") }
-                }
-            } catch (e: Exception) {
                 if (active) {
-                    if (connectedNotified.getAndSet(false)) {
-                        mainHandler.post { listener.onDisconnected("Lost online connection.") }
-                    } else {
-                        val reason = e.message ?: "check internet"
-                        postError("Unable to connect online: $reason")
-                    }
+                    sleepQuietly(1000L)
                 }
             }
         }.apply {
             name = "FoggyBoxes-OnlineStream"
             isDaemon = true
             start()
+        }
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
         }
     }
 
@@ -159,7 +210,7 @@ class OnlineRelayTransport(
         }
         val fromSid = env.optString("sid", "")
         if (fromSid.isBlank() || fromSid == senderId) {
-            return // Ignore our own echoed messages
+            return
         }
         val payloadStr = env.optString("payload", "")
         val message = NetMessage.fromJson(payloadStr) ?: return
@@ -170,6 +221,7 @@ class OnlineRelayTransport(
                 return
             }
         } else if (!isHostRole && message is NetMessage.StartGame) {
+            mainHandler.removeCallbacks(guestHelloRetryRunnable)
             if (connectedNotified.compareAndSet(false, true)) {
                 mainHandler.post {
                     listener.onConnected(message.hostName, false)
@@ -203,10 +255,9 @@ class OnlineRelayTransport(
                     setRequestProperty("User-Agent", "FoggyBoxes-Android/${BuildConfig.VERSION_NAME}")
                 }
                 conn.outputStream.use { it.write(envelope.toByteArray(Charsets.UTF_8)) }
-                conn.responseCode // Trigger send
+                conn.responseCode
                 conn.disconnect()
             } catch (_: Exception) {
-                // Keep session alive; transient failures can be retried
             }
         }
     }
@@ -214,6 +265,8 @@ class OnlineRelayTransport(
     override fun disconnect() {
         active = false
         connectedNotified.set(false)
+        roomReadyNotified.set(false)
+        mainHandler.removeCallbacks(guestHelloRetryRunnable)
         try {
             streamConnection?.disconnect()
         } catch (_: Throwable) {

@@ -38,42 +38,136 @@ object AppUpdater {
     private val releasesApiUrl: String
         get() = "https://api.github.com/repos/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases?per_page=20"
 
+    private val releasesAtomUrl: String
+        get() = "$repoHtmlUrl/releases.atom"
+
     suspend fun checkForUpdates(includePrereleases: Boolean): UpdateCheckResult =
         withContext(Dispatchers.IO) {
             try {
-                val connection = (URL(releasesApiUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 10_000
-                    readTimeout = 10_000
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("User-Agent", "FoggyBoxes-Android/${BuildConfig.VERSION_NAME}")
+                val apiResult = fetchViaGitHubApi(includePrereleases)
+                if (apiResult != null) {
+                    return@withContext apiResult
                 }
-
-                val code = connection.responseCode
-                if (code == HttpURLConnection.HTTP_NOT_FOUND) {
-                    return@withContext UpdateCheckResult.NoReleasesYet(repoHtmlUrl)
-                }
-                if (code !in 200..299) {
-                    return@withContext UpdateCheckResult.Error("GitHub returned HTTP $code")
-                }
-
-                val responseText = BufferedReader(InputStreamReader(connection.inputStream)).use {
-                    it.readText()
-                }
-                val releases = JSONArray(responseText)
-                val candidate = findBestCandidate(releases, includePrereleases)
-                    ?: return@withContext UpdateCheckResult.NoReleasesYet(repoHtmlUrl)
-
-                val currentVersion = BuildConfig.VERSION_NAME
-                if (isNewerVersion(candidate.tagName, currentVersion)) {
-                    UpdateCheckResult.UpdateAvailable(candidate)
-                } else {
-                    UpdateCheckResult.UpToDate(currentVersion)
-                }
+                // Rate-limited (HTTP 403/429) on api.github.com -> fall back to public releases.atom feed
+                fetchViaAtomFeed(includePrereleases)
             } catch (e: Exception) {
-                UpdateCheckResult.Error(e.message ?: "Unable to reach GitHub")
+                val msg = e.message ?: "Unable to reach GitHub"
+                UpdateCheckResult.Error(msg)
             }
         }
+
+    private fun fetchViaGitHubApi(includePrereleases: Boolean): UpdateCheckResult? {
+        val connection = (URL(releasesApiUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "FoggyBoxes-Android/${BuildConfig.VERSION_NAME}")
+        }
+
+        val code = connection.responseCode
+        if (code == HttpURLConnection.HTTP_FORBIDDEN || code == 429) {
+            connection.disconnect()
+            return null // Trigger Atom feed fallback
+        }
+        if (code == HttpURLConnection.HTTP_NOT_FOUND) {
+            connection.disconnect()
+            return UpdateCheckResult.NoReleasesYet(repoHtmlUrl)
+        }
+        if (code !in 200..299) {
+            connection.disconnect()
+            return UpdateCheckResult.Error("GitHub returned HTTP $code")
+        }
+
+        val responseText = BufferedReader(InputStreamReader(connection.inputStream)).use {
+            it.readText()
+        }
+        connection.disconnect()
+
+        val releases = JSONArray(responseText)
+        val candidate = findBestCandidate(releases, includePrereleases)
+            ?: return UpdateCheckResult.NoReleasesYet(repoHtmlUrl)
+
+        val currentVersion = BuildConfig.VERSION_NAME
+        return if (isNewerVersion(candidate.tagName, currentVersion)) {
+            UpdateCheckResult.UpdateAvailable(candidate)
+        } else {
+            UpdateCheckResult.UpToDate(currentVersion)
+        }
+    }
+
+    private fun fetchViaAtomFeed(includePrereleases: Boolean): UpdateCheckResult {
+        val connection = (URL(releasesAtomUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("Accept", "application/atom+xml, application/xml, text/xml")
+            setRequestProperty("User-Agent", "FoggyBoxes-Android/${BuildConfig.VERSION_NAME}")
+        }
+
+        val code = connection.responseCode
+        if (code == HttpURLConnection.HTTP_NOT_FOUND) {
+            connection.disconnect()
+            return UpdateCheckResult.NoReleasesYet(repoHtmlUrl)
+        }
+        if (code !in 200..299) {
+            connection.disconnect()
+            return UpdateCheckResult.Error("GitHub returned HTTP $code")
+        }
+
+        val xml = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use {
+            it.readText()
+        }
+        connection.disconnect()
+
+        val entryRegex = Regex("<entry>(.*?)</entry>", RegexOption.DOT_MATCHES_ALL)
+        val linkRegex = Regex("href=\"([^\"]*/releases/tag/([^\"]+))\"")
+        val titleRegex = Regex("<title[^>]*>(.*?)</title>", RegexOption.DOT_MATCHES_ALL)
+
+        for (match in entryRegex.findAll(xml)) {
+            val entryXml = match.groupValues[1]
+            val linkMatch = linkRegex.find(entryXml) ?: continue
+            val htmlUrl = linkMatch.groupValues[1]
+            val tag = Uri.decode(linkMatch.groupValues[2]).trim()
+            if (tag.isEmpty()) continue
+
+            val isPre = isPrereleaseTag(tag)
+            if (isPre && !includePrereleases) continue
+
+            val rawTitle = titleRegex.find(entryXml)?.groupValues?.get(1)?.trim().orEmpty()
+            val title = rawTitle.ifBlank { "Foggy Boxes $tag" }
+            val normalizedVer = tag.removePrefix("v").removePrefix("V")
+            val expectedApk = "FoggyBoxes-v$normalizedVer.apk"
+            val directApkUrl = "$repoHtmlUrl/releases/download/$tag/$expectedApk"
+
+            val release = ReleaseInfo(
+                tagName = tag,
+                title = title,
+                body = "New release available on GitHub.",
+                isPrerelease = isPre,
+                htmlUrl = htmlUrl,
+                apkDownloadUrl = directApkUrl,
+                apkAssetName = expectedApk
+            )
+
+            val currentVersion = BuildConfig.VERSION_NAME
+            return if (isNewerVersion(release.tagName, currentVersion)) {
+                UpdateCheckResult.UpdateAvailable(release)
+            } else {
+                UpdateCheckResult.UpToDate(currentVersion)
+            }
+        }
+
+        return UpdateCheckResult.NoReleasesYet(repoHtmlUrl)
+    }
+
+    private fun isPrereleaseTag(tag: String): Boolean {
+        val lower = tag.lowercase()
+        return lower.contains("-alpha") ||
+            lower.contains("-beta") ||
+            lower.contains("-rc") ||
+            lower.contains("-pre")
+    }
 
     fun openReleaseOnGitHub(context: Context, release: ReleaseInfo, preferDirectApk: Boolean = false) {
         val targetUrl = if (preferDirectApk && !release.apkDownloadUrl.isNullOrBlank()) {
@@ -136,10 +230,6 @@ object AppUpdater {
         return null to null
     }
 
-    /**
-     * Compares semantic versions like "v1.0.1", "1.1.0-beta.1", "v1.1.0".
-     * Returns true if [remoteTag] is strictly newer than [localVersion].
-     */
     internal fun isNewerVersion(remoteTag: String, localVersion: String): Boolean {
         val remote = parseSemVer(remoteTag)
         val local = parseSemVer(localVersion)
@@ -151,7 +241,6 @@ object AppUpdater {
             if (r != l) return r > l
         }
 
-        // Same numeric core: stable release > prerelease
         if (remote.prerelease == null && local.prerelease != null) return true
         if (remote.prerelease != null && local.prerelease == null) return false
         if (remote.prerelease == null && local.prerelease == null) return false

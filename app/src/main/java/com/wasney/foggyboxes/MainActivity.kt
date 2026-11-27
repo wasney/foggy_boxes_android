@@ -127,6 +127,11 @@ class MainActivity : AppCompatActivity() {
         handleIncomingInviteIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        (activeTransport as? OnlineRelayTransport)?.resumeIfNeeded()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
