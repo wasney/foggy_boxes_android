@@ -3,8 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = "1.1.1"
-val appVersionCode = 6
+val appVersionName = "1.1.2"
+val appVersionCode = 7
 
 val envKeystorePath = System.getenv("FOGGY_BOXES_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
 val envStorePassword = System.getenv("FOGGY_BOXES_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }

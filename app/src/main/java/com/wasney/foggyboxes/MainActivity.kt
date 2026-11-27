@@ -62,6 +62,9 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var aiJob: Job? = null
 
+    // Live in-memory game mode (source of truth for active session)
+    private var activeGameMode: GameMode = GameMode.VS_AI
+
     // 2-Device Serverless P2P state
     private var activeTransport: P2pTransport? = null
     private var isP2pConnected: Boolean = false
@@ -108,9 +111,13 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         prefs = GamePrefs(this)
-        if (prefs.gameMode == GameMode.TWO_DEVICE) {
-            prefs.gameMode = GameMode.VS_AI
+        activeGameMode = if (prefs.gameMode == GameMode.PASS_AND_PLAY) {
+            GameMode.PASS_AND_PLAY
+        } else {
+            GameMode.VS_AI
         }
+        prefs.gameMode = activeGameMode
+
         bindViews()
         setupListeners()
         startNewGame()
@@ -147,10 +154,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun syncModeToggleUi() {
         suppressModeToggleCallback = true
-        val checkedId = when (prefs.gameMode) {
+        val checkedId = when (activeGameMode) {
             GameMode.PASS_AND_PLAY -> R.id.btnModePassPlay
             GameMode.TWO_DEVICE -> R.id.btnModeTwoDevice
-            else -> R.id.btnModeAi
+            GameMode.VS_AI -> R.id.btnModeAi
         }
         toggleGameMode.check(checkedId)
         suppressModeToggleCallback = false
@@ -170,16 +177,20 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 R.id.btnModePassPlay -> {
-                    if (isP2pConnected) disconnectP2p(sendBye = true, revertToAi = false)
-                    if (prefs.gameMode != GameMode.PASS_AND_PLAY) {
-                        prefs.gameMode = GameMode.PASS_AND_PLAY
+                    if (isP2pConnected) {
+                        confirmLeaveP2pFor(GameMode.PASS_AND_PLAY)
+                    } else if (activeGameMode != GameMode.PASS_AND_PLAY) {
+                        activeGameMode = GameMode.PASS_AND_PLAY
+                        prefs.gameMode = activeGameMode
                         startNewGame()
                     }
                 }
                 else -> {
-                    if (isP2pConnected) disconnectP2p(sendBye = true, revertToAi = false)
-                    if (prefs.gameMode != GameMode.VS_AI) {
-                        prefs.gameMode = GameMode.VS_AI
+                    if (isP2pConnected) {
+                        confirmLeaveP2pFor(GameMode.VS_AI)
+                    } else if (activeGameMode != GameMode.VS_AI) {
+                        activeGameMode = GameMode.VS_AI
+                        prefs.gameMode = activeGameMode
                         startNewGame()
                     }
                 }
@@ -187,11 +198,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnQuickOption.setOnClickListener {
-            when (prefs.gameMode) {
+            when (activeGameMode) {
                 GameMode.TWO_DEVICE -> {
                     if (isP2pConnected) {
-                        disconnectP2p(sendBye = true, revertToAi = true)
-                        Toast.makeText(this, "Left 2-device match.", Toast.LENGTH_SHORT).show()
+                        confirmLeaveP2pFor(GameMode.VS_AI)
                     } else {
                         showMultiplayerDialog()
                     }
@@ -218,7 +228,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnNewGame.setOnClickListener {
-            if (prefs.gameMode == GameMode.TWO_DEVICE && isP2pConnected) {
+            if (activeGameMode == GameMode.TWO_DEVICE && isP2pConnected) {
                 val seed = System.currentTimeMillis()
                 val size = prefs.gridSize
                 val bonus = prefs.bonusBoxesEnabled
@@ -245,6 +255,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun confirmLeaveP2pFor(targetMode: GameMode) {
+        syncModeToggleUi()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Leave 2-Device Match?")
+            .setMessage("This will disconnect you from $remotePeerName.")
+            .setPositiveButton("Leave") { _, _ ->
+                disconnectP2p(sendBye = true, revertToAi = false)
+                activeGameMode = targetMode
+                prefs.gameMode = targetMode
+                syncModeToggleUi()
+                startNewGame()
+            }
+            .setNegativeButton("Stay", null)
+            .show()
+    }
+
     private fun applyBoardPlayerStyles() {
         foggyBoardView.setPlayerStyle(
             p1Color = prefs.player1ColorInt,
@@ -265,7 +291,7 @@ class MainActivity : AppCompatActivity() {
         )
         foggyBoardView.engine = engine
         foggyBoardView.p1Badge = badgeFor(prefs.player1Name, "P1")
-        foggyBoardView.p2Badge = if (prefs.gameMode == GameMode.VS_AI) {
+        foggyBoardView.p2Badge = if (activeGameMode == GameMode.VS_AI) {
             "AI"
         } else {
             badgeFor(prefs.player2Name, "P2")
@@ -278,6 +304,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun startSyncedP2pGame(gridSize: Int, bonusEnabled: Boolean, bonusSeed: Long) {
         aiJob?.cancel()
+        activeGameMode = GameMode.TWO_DEVICE
+        syncModeToggleUi()
         engine = FoggyBoxesEngine(
             boxRows = gridSize,
             boxCols = gridSize,
@@ -296,20 +324,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleHumanMove(move: EdgeMove) {
-        if (prefs.gameMode == GameMode.VS_AI && engine.currentPlayer == 2) return
-        if (prefs.gameMode == GameMode.TWO_DEVICE) {
+        if (activeGameMode == GameMode.VS_AI && engine.currentPlayer == 2) return
+        if (activeGameMode == GameMode.TWO_DEVICE) {
             if (!isP2pConnected || engine.currentPlayer != localPlayerNumber()) return
         }
 
         val result = engine.applyMove(move)
         if (!result.valid) return
 
-        if (prefs.gameMode == GameMode.TWO_DEVICE && isP2pConnected) {
+        if (activeGameMode == GameMode.TWO_DEVICE && isP2pConnected) {
             activeTransport?.send(NetMessage.Move(move))
         }
 
         triggerFeedback(result.claimedBoxes.isNotEmpty(), result.bonusClaimed)
-        foggyBoardView.inputEnabled = when (prefs.gameMode) {
+        foggyBoardView.inputEnabled = when (activeGameMode) {
             GameMode.TWO_DEVICE -> !result.gameOver && engine.currentPlayer == localPlayerNumber()
             GameMode.VS_AI -> !result.gameOver && engine.currentPlayer == 1
             GameMode.PASS_AND_PLAY -> !result.gameOver
@@ -319,13 +347,13 @@ class MainActivity : AppCompatActivity() {
 
         if (result.gameOver) {
             handleGameOver()
-        } else if (prefs.gameMode == GameMode.VS_AI && engine.currentPlayer == 2) {
+        } else if (activeGameMode == GameMode.VS_AI && engine.currentPlayer == 2) {
             scheduleAiTurn()
         }
     }
 
     private fun handleRemoteMove(move: EdgeMove) {
-        if (prefs.gameMode != GameMode.TWO_DEVICE || !isP2pConnected) return
+        if (activeGameMode != GameMode.TWO_DEVICE || !isP2pConnected) return
         val result = engine.applyMove(move)
         if (!result.valid) return
 
@@ -345,7 +373,7 @@ class MainActivity : AppCompatActivity() {
         updateHud()
 
         aiJob = uiScope.launch {
-            while (!engine.isGameOver() && engine.currentPlayer == 2 && prefs.gameMode == GameMode.VS_AI) {
+            while (!engine.isGameOver() && engine.currentPlayer == 2 && activeGameMode == GameMode.VS_AI) {
                 delay(360L)
                 val aiMove = FoggyBoxesAi.chooseMove(engine, prefs.aiDifficulty) ?: break
                 val result = engine.applyMove(aiMove)
@@ -366,11 +394,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleUndo() {
-        if (prefs.gameMode == GameMode.TWO_DEVICE) return
+        if (activeGameMode == GameMode.TWO_DEVICE) return
         aiJob?.cancel()
         if (!engine.canUndo()) return
 
-        if (prefs.gameMode == GameMode.VS_AI) {
+        if (activeGameMode == GameMode.VS_AI) {
             do {
                 if (!engine.undoLastMove()) break
             } while (engine.currentPlayer == 2 && engine.canUndo())
@@ -384,8 +412,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateHud() {
-        val isAi = prefs.gameMode == GameMode.VS_AI
-        val isP2p = prefs.gameMode == GameMode.TWO_DEVICE
+        val isAi = activeGameMode == GameMode.VS_AI
+        val isP2p = activeGameMode == GameMode.TWO_DEVICE
 
         val p1Label = when {
             isP2p -> if (isP2pHost) "${prefs.player1Name} (You)" else remotePeerName
@@ -462,8 +490,8 @@ class MainActivity : AppCompatActivity() {
         foggyBoardView.inputEnabled = false
         soundEffects.playGameOver(prefs.soundEnabled)
 
-        val isAi = prefs.gameMode == GameMode.VS_AI
-        val isP2p = prefs.gameMode == GameMode.TWO_DEVICE
+        val isAi = activeGameMode == GameMode.VS_AI
+        val isP2p = activeGameMode == GameMode.TWO_DEVICE
         val p1Label = when {
             isP2p -> if (isP2pHost) "You" else remotePeerName
             isAi -> "You"
@@ -705,7 +733,7 @@ class MainActivity : AppCompatActivity() {
                 isP2pHost = isHost
                 remotePeerName = peerName
                 activeP2pMode = mode
-                prefs.gameMode = GameMode.TWO_DEVICE
+                activeGameMode = GameMode.TWO_DEVICE
                 syncModeToggleUi()
                 multiplayerDialog?.dismiss()
                 multiplayerDialog = null
@@ -716,15 +744,20 @@ class MainActivity : AppCompatActivity() {
                     val seed = System.currentTimeMillis()
                     val size = prefs.gridSize
                     val bonus = prefs.bonusBoxesEnabled
-                    activeTransport?.send(
-                        NetMessage.StartGame(
-                            gridSize = size,
-                            bonusEnabled = bonus,
-                            bonusSeed = seed,
-                            hostName = prefs.player1Name
-                        )
-                    )
                     startSyncedP2pGame(size, bonus, seed)
+                    uiScope.launch {
+                        delay(150L)
+                        if (isP2pConnected) {
+                            activeTransport?.send(
+                                NetMessage.StartGame(
+                                    gridSize = size,
+                                    bonusEnabled = bonus,
+                                    bonusSeed = seed,
+                                    hostName = prefs.player1Name
+                                )
+                            )
+                        }
+                    }
                 } else {
                     startSyncedP2pGame(prefs.gridSize, prefs.bonusBoxesEnabled, System.currentTimeMillis())
                 }
@@ -784,6 +817,7 @@ class MainActivity : AppCompatActivity() {
         isP2pHost = false
         activeP2pMode = null
         if (revertToAi) {
+            activeGameMode = GameMode.VS_AI
             prefs.gameMode = GameMode.VS_AI
             syncModeToggleUi()
             startNewGame()
@@ -978,12 +1012,12 @@ class MainActivity : AppCompatActivity() {
                 prefs.includePrereleases = switchPrerelease.isChecked
                 prefs.autoCheckUpdates = switchAutoUpdate.isChecked
 
-                if (boardSettingsChanged && prefs.gameMode != GameMode.TWO_DEVICE) {
+                if (boardSettingsChanged && activeGameMode != GameMode.TWO_DEVICE) {
                     startNewGame()
                 } else {
-                    if (prefs.gameMode != GameMode.TWO_DEVICE) {
+                    if (activeGameMode != GameMode.TWO_DEVICE) {
                         foggyBoardView.p1Badge = badgeFor(prefs.player1Name, "P1")
-                        foggyBoardView.p2Badge = if (prefs.gameMode == GameMode.VS_AI) {
+                        foggyBoardView.p2Badge = if (activeGameMode == GameMode.VS_AI) {
                             "AI"
                         } else {
                             badgeFor(prefs.player2Name, "P2")

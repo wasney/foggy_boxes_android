@@ -19,6 +19,7 @@ class GamePrefs(context: Context) {
     var gameMode: GameMode
         get() = when (prefs.getString(KEY_GAME_MODE, GameMode.VS_AI.name)) {
             GameMode.PASS_AND_PLAY.name -> GameMode.PASS_AND_PLAY
+            GameMode.TWO_DEVICE.name -> GameMode.TWO_DEVICE
             else -> GameMode.VS_AI
         }
         set(value) = prefs.edit().putString(KEY_GAME_MODE, value.name).apply()
